@@ -834,6 +834,95 @@ void checkLevelUp(GameConfig& cfg, GameState& st, int originRow, int originCol, 
     }
 }
 
+// ─── tickGame: extracted core game-tick logic (the seam) ─────────────────
+// This function encapsulates movement, collision detection, scoring,
+// snake growth/shrink, and power-up pickup.  It contains NO I/O, NO
+// threading, NO sleep — only pure game-state mutation.
+//
+// Parameters:
+//   cfg          – game configuration (borders, score values, etc.)
+//   st           – mutable game state (snake, food, score, ...)
+//   newDirection  – direction input for this tick
+//
+// Returns true if food was eaten this tick (caller handles rendering).
+bool tickGame(GameConfig& cfg, GameState& st, Dir newDirection) {
+    // Direction update — ignore reversal
+    if (!isOpposite(st.dir, newDirection)) st.dir = newDirection;
+
+    // Move the head
+    Vec newHead = step(st.snake.front(), st.dir);
+
+    // Border collision
+    if (cfg.bordersEnabled) {
+        if (!inBounds(cfg, newHead)) { st.gameOver = true; return false; }
+    } else {
+        newHead = wrapPosition(cfg, newHead);
+    }
+
+    // Obstacle, dynamic obstacle, and self-collision
+    if (!st.gameOver && st.activePowerUp != INVINCIBILITY) {
+        if (st.obstacles.count({newHead.r, newHead.c})) st.gameOver = true;
+        for (auto& dob : st.dynamicObstacles)
+            if (dob.pos.r == newHead.r && dob.pos.c == newHead.c) st.gameOver = true;
+        for (auto &seg : st.snake)
+            if (seg.r == newHead.r && seg.c == newHead.c) { st.gameOver = true; break; }
+    }
+    if (st.gameOver) return false;
+
+    // Advance the snake
+    st.snake.push_front(newHead);
+    st.moves++;
+    st.moveHistory.push_back({st.dir, newHead});
+
+    // Check food
+    bool ate = (newHead.r == st.food.r && newHead.c == st.food.c);
+    if (ate) {
+        if (st.foodType == GOLDEN) {
+            st.score += cfg.goldenAppleScore;
+            st.goldenApplesEaten++;
+            st.segmentsToGrow += 2;
+        } else if (st.foodType == POISON) {
+            st.score += cfg.poisonApplePenalty;
+            st.poisonApplesEaten++;
+            st.segmentsToShrink += 2;
+        } else {
+            st.score += cfg.normalAppleScore;
+            st.segmentsToGrow += 1;
+        }
+    }
+
+    // Power-up pickup
+    for (auto it = st.powerUps.begin(); it != st.powerUps.end();) {
+        if (it->pos.r == newHead.r && it->pos.c == newHead.c) {
+            st.activePowerUp = it->type;
+            st.powerUpTimer = it->duration;
+            it = st.powerUps.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Power-up timer
+    if (st.powerUpTimer > 0) {
+        st.powerUpTimer--;
+        if (st.powerUpTimer == 0) st.activePowerUp = NONE;
+    }
+
+    // Grow / shrink the tail
+    if (st.segmentsToGrow > 0) {
+        st.segmentsToGrow--;
+    } else if (st.segmentsToShrink > 0 && st.snake.size() > 3) {
+        st.segmentsToShrink--;
+        st.snake.pop_back();
+        st.snake.pop_back();
+        if (st.snake.size() <= 1) { st.gameOver = true; return false; }
+    } else {
+        st.snake.pop_back();
+    }
+
+    return ate;
+}
+
 void runGame(GameConfig cfg, GameState& st, LayoutInfo& layout) {
     currentKeys = cfg.keys;
 
@@ -874,7 +963,6 @@ void runGame(GameConfig cfg, GameState& st, LayoutInfo& layout) {
         }
 
         Dir nd = inputDir.load();
-        if (!isOpposite(st.dir, nd)) st.dir = nd;
         if (inputQuit.load()) { st.quit = true; break; }
 
         updateGameSpeed(cfg, st);
@@ -893,66 +981,22 @@ void runGame(GameConfig cfg, GameState& st, LayoutInfo& layout) {
 
         if (frameCount % 150 == 0) spawnPowerUp(cfg, st);
 
-        Vec newHead = step(st.snake.front(), st.dir);
-        if (cfg.bordersEnabled) {
-            if (!inBounds(cfg, newHead)) st.gameOver = true;
-        } else {
-            newHead = wrapPosition(cfg, newHead);
-        }
-
-        if (!st.gameOver && st.activePowerUp != INVINCIBILITY) {
-            if (st.obstacles.count({newHead.r, newHead.c})) st.gameOver = true;
-            for (auto& dob : st.dynamicObstacles)
-                if (dob.pos.r == newHead.r && dob.pos.c == newHead.c) st.gameOver = true;
-            for (auto &seg : st.snake)
-                if (seg.r == newHead.r && seg.c == newHead.c) { st.gameOver = true; break; }
-        }
+        Vec tail = st.snake.back();
+        bool ate = tickGame(cfg, st, nd);
         if (st.gameOver) break;
 
-        Vec tail = st.snake.back();
-        st.snake.push_front(newHead);
-        st.moves++;
-        st.moveHistory.push_back({st.dir, newHead});
-
-        bool ate = (newHead.r == st.food.r && newHead.c == st.food.c);
         if (ate) {
-            if (st.foodType == GOLDEN) {
-                st.score += cfg.goldenAppleScore;
-                st.goldenApplesEaten++;
-                st.segmentsToGrow += 2;
-            } else if (st.foodType == POISON) {
-                st.score += cfg.poisonApplePenalty;
-                st.poisonApplesEaten++;
-                st.segmentsToShrink += 2;
-            } else {
-                st.score += cfg.normalAppleScore;
-                st.segmentsToGrow += 1;
-            }
             placeFood(cfg, st);
             checkLevelUp(cfg, st, originRow, originCol, layout);
         }
 
-        for (auto it = st.powerUps.begin(); it != st.powerUps.end();) {
-            if (it->pos.r == newHead.r && it->pos.c == newHead.c) {
-                st.activePowerUp = it->type;
-                st.powerUpTimer = it->duration;
-                it = st.powerUps.erase(it);
-            } else {
-                ++it;
-            }
-        }
-
-        if (st.powerUpTimer > 0) {
-            st.powerUpTimer--;
-            if (st.powerUpTimer == 0) st.activePowerUp = NONE;
-        }
-
         if (st.activePowerUp == MAGNET && frameCount % 10 == 0) {
+            Vec magnetHead = st.snake.front();
             Vec foodDir = {0, 0};
-            if (st.food.r < newHead.r) foodDir.r = 1;
-            else if (st.food.r > newHead.r) foodDir.r = -1;
-            if (st.food.c < newHead.c) foodDir.c = 1;
-            else if (st.food.c > newHead.c) foodDir.c = -1;
+            if (st.food.r < magnetHead.r) foodDir.r = 1;
+            else if (st.food.r > magnetHead.r) foodDir.r = -1;
+            if (st.food.c < magnetHead.c) foodDir.c = 1;
+            else if (st.food.c > magnetHead.c) foodDir.c = -1;
 
             Vec newFood = {st.food.r + foodDir.r, st.food.c + foodDir.c};
             if (inBounds(cfg, newFood) && !st.obstacles.count({newFood.r, newFood.c})) {
@@ -965,20 +1009,8 @@ void runGame(GameConfig cfg, GameState& st, LayoutInfo& layout) {
             }
         }
 
-        if (st.segmentsToGrow > 0) {
-            st.segmentsToGrow--;
-        } else if (st.segmentsToShrink > 0 && st.snake.size() > 3) {
-            st.segmentsToShrink--;
-            st.snake.pop_back();
-            if (!st.snake.empty()) {
-                Vec extraTail = st.snake.back();
-                drawCell(cfg, originRow, originCol, extraTail, EMPTY);
-            }
-            st.snake.pop_back();
-            drawCell(cfg, originRow, originCol, tail, EMPTY);
-            if (st.snake.size() <= 1) { st.gameOver = true; break; }
-        } else {
-            st.snake.pop_back();
+        // Rendering: clear old tail if snake didn't grow
+        if (st.snake.back().r != tail.r || st.snake.back().c != tail.c) {
             drawCell(cfg, originRow, originCol, tail, EMPTY);
         }
 
@@ -1004,6 +1036,7 @@ void runGame(GameConfig cfg, GameState& st, LayoutInfo& layout) {
     if (inputThread.joinable()) inputThread.join();
 }
 
+#ifndef TESTING
 int main() {
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
@@ -1062,3 +1095,4 @@ int main() {
     #endif
     return 0;
 }
+#endif // TESTING
